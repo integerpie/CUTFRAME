@@ -1,0 +1,8 @@
+{
+  "name": "Cutframe Studio",
+  "description": "Offline-ready client-side video and audio workbench for converting media, extracting frames, trimming clips, and creating static photo-audio videos.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

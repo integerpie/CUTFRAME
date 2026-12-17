@@ -1,0 +1,88 @@
+name: Build Android APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    name: Build Cutframe Studio APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build web bundle
+        run: npm run build
+
+      - name: Initialize & sync Capacitor Android
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Configure Android manifest heap & launcher icons
+        run: |
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            const manifestPath = "android/app/src/main/AndroidManifest.xml";
+            let manifest = fs.readFileSync(manifestPath, "utf8");
+            if (!manifest.includes("android:largeHeap")) {
+              manifest = manifest.replace(
+                "<application",
+                "<application\n        android:largeHeap=\"true\""
+              );
+              fs.writeFileSync(manifestPath, manifest);
+            }
+
+            const resDir = "android/app/src/main/res";
+            const mipmaps = ["mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi"];
+            for (const dir of mipmaps) {
+              const targetDir = path.join(resDir, dir);
+              if (fs.existsSync(targetDir)) {
+                const src = dir === "mipmap-xxxhdpi" || dir === "mipmap-xxhdpi"
+                  ? "public/pwa-512x512.png"
+                  : "public/pwa-192x192.png";
+                fs.copyFileSync(src, path.join(targetDir, "ic_launcher.png"));
+                fs.copyFileSync(src, path.join(targetDir, "ic_launcher_round.png"));
+                const fg = path.join(targetDir, "ic_launcher_foreground.png");
+                if (fs.existsSync(fg)) {
+                  fs.copyFileSync("public/pwa-maskable-512x512.png", fg);
+                }
+              }
+            }
+          '
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Cutframe-Studio-Android-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30

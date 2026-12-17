@@ -1,0 +1,664 @@
+import React, {useEffect, useRef, useState} from 'react';
+import JSZip from 'jszip';
+import {
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FolderArchive,
+  Layers,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {ffmpegService} from '../../services/ffmpegService';
+import {ExtractedFrame, MediaMetadata} from '../../types/media';
+import {
+  formatBytes,
+  formatTimecode,
+  getBaseName,
+  mimeForExtension,
+  probeMediaFile,
+  sanitizeVirtualName,
+  triggerDownload,
+} from '../../utils/media';
+import {JobProgressBar} from '../JobProgressBar';
+import {MediaDropzone} from '../MediaDropzone';
+
+interface ExtractFramesToolProps {
+  incomingFile: File | null;
+  onConsumeIncoming: () => void;
+}
+
+export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
+  incomingFile,
+  onConsumeIncoming,
+}) => {
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  const [file, setFile] = useState<File | null>(null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
+  const [currentTime, setCurrentTime] = useState(0);
+
+  const [batchMode, setBatchMode] = useState<'interval' | 'fps'>('interval');
+  const [intervalSeconds, setIntervalSeconds] = useState(2);
+  const [fpsRate, setFpsRate] = useState(1);
+  const [rangeStart, setRangeStart] = useState(0);
+  const [rangeEnd, setRangeEnd] = useState(0);
+  const [imageFormat, setImageFormat] = useState<'jpg' | 'webp' | 'png'>('jpg');
+  const [maxWidth, setMaxWidth] = useState<'480' | '720' | '1080' | 'original'>('720');
+  const [imageQuality, setImageQuality] = useState<'compact' | 'balanced' | 'high'>('balanced');
+  const [maxFrames, setMaxFrames] = useState(24);
+
+  const [frames, setFrames] = useState<ExtractedFrame[]>([]);
+  const [lightboxFrame, setLightboxFrame] = useState<ExtractedFrame | null>(null);
+
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [stageText, setStageText] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [isZipping, setIsZipping] = useState(false);
+
+  const clearFrames = () => {
+    frames.forEach((f) => URL.revokeObjectURL(f.url));
+    setFrames([]);
+  };
+
+  const handleFileSelect = async (selected: File) => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl);
+    clearFrames();
+    const url = URL.createObjectURL(selected);
+    setFile(selected);
+    setPreviewUrl(url);
+    setCurrentTime(0);
+    setError(null);
+
+    const probed = await probeMediaFile(selected);
+    setMetadata(probed);
+    setRangeStart(0);
+    setRangeEnd(probed.duration > 0 ? Number(probed.duration.toFixed(2)) : 10);
+  };
+
+  useEffect(() => {
+    if (incomingFile) {
+      void handleFileSelect(incomingFile);
+      onConsumeIncoming();
+    }
+  }, [incomingFile]);
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  const stepFrame = (deltaFrames: number) => {
+    const vid = videoRef.current;
+    if (!vid) return;
+    const step = deltaFrames * (1 / 30);
+    const next = Math.max(0, Math.min(vid.duration || 0, vid.currentTime + step));
+    vid.currentTime = next;
+    setCurrentTime(next);
+  };
+
+  const qualityDecimal = imageQuality === 'compact' ? 0.68 : imageQuality === 'balanced' ? 0.82 : 0.94;
+
+  const captureCurrentFrame = async () => {
+    const vid = videoRef.current;
+    if (!vid || !file || vid.videoWidth === 0) return;
+
+    let targetW = vid.videoWidth;
+    let targetH = vid.videoHeight;
+    if (maxWidth !== 'original') {
+      const cap = Number(maxWidth);
+      if (targetW > cap) {
+        const ratio = cap / targetW;
+        targetW = cap;
+        targetH = Math.round(targetH * ratio);
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.drawImage(vid, 0, 0, targetW, targetH);
+    const mime = mimeForExtension(imageFormat);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, mime, imageFormat === 'png' ? undefined : qualityDecimal)
+    );
+    if (!blob) return;
+
+    const ts = vid.currentTime;
+    const name = `${getBaseName(file.name)}_frame_${ts.toFixed(2).replace('.', '-')}s.${imageFormat}`;
+    const item: ExtractedFrame = {
+      id: crypto.randomUUID(),
+      name,
+      timestamp: ts,
+      url: URL.createObjectURL(blob),
+      blob,
+      width: targetW,
+      height: targetH,
+    };
+    setFrames((prev) => [item, ...prev]);
+  };
+
+  const handleBatchExtract = async () => {
+    if (!file) return;
+    setIsProcessing(true);
+    setProgress(2);
+    setStageText('Starting frame extraction...');
+    setError(null);
+
+    const inputVirtual = sanitizeVirtualName(file.name, 'video');
+    const safeStart = Math.max(0, rangeStart);
+    const safeEnd = rangeEnd > safeStart ? rangeEnd : safeStart + 10;
+    const duration = Math.max(0.2, safeEnd - safeStart);
+
+    const vfFps =
+      batchMode === 'interval'
+        ? `fps=1/${Math.max(0.2, intervalSeconds)}`
+        : `fps=${Math.max(0.2, fpsRate)}`;
+
+    const vfParts = [vfFps];
+    if (maxWidth !== 'original') {
+      vfParts.push(`scale='min(${maxWidth},iw)':-2:flags=lanczos`);
+    }
+
+    const args = [
+      '-ss',
+      safeStart.toFixed(3),
+      '-i',
+      inputVirtual,
+      '-t',
+      duration.toFixed(3),
+      '-vf',
+      vfParts.join(','),
+      '-frames:v',
+      String(Math.max(1, Math.min(120, maxFrames))),
+    ];
+
+    if (imageFormat === 'jpg') {
+      const qv = imageQuality === 'compact' ? '8' : imageQuality === 'balanced' ? '5' : '2';
+      args.push('-q:v', qv);
+    } else if (imageFormat === 'webp') {
+      const wq = imageQuality === 'compact' ? '65' : imageQuality === 'balanced' ? '80' : '92';
+      args.push('-quality', wq);
+    } else {
+      args.push('-compression_level', '9');
+    }
+    args.push(`frame_%04d.${imageFormat}`);
+
+    try {
+      const files = await ffmpegService.runMultiOutputJob({
+        args,
+        inputs: [{name: inputVirtual, source: file}],
+        listDirPrefix: 'frame_',
+        expectedDuration: duration,
+        onProgress: (pct, msg) => {
+          setProgress(pct);
+          setStageText(msg);
+        },
+      });
+
+      const mime = mimeForExtension(imageFormat);
+      const stepSec = batchMode === 'interval' ? intervalSeconds : 1 / fpsRate;
+      const base = getBaseName(file.name);
+      const newFrames: ExtractedFrame[] = files.map((entry, idx) => {
+        const blob = new Blob([new Uint8Array(entry.data)], {type: mime});
+        const ts = safeStart + idx * stepSec;
+        return {
+          id: crypto.randomUUID(),
+          name: `${base}_${String(idx + 1).padStart(3, '0')}.${imageFormat}`,
+          timestamp: ts,
+          url: URL.createObjectURL(blob),
+          blob,
+          width: metadata?.width || 0,
+          height: metadata?.height || 0,
+        };
+      });
+
+      if (newFrames.length === 0) {
+        setError('No frames matched that time range or interval.');
+      } else {
+        setFrames((prev) => [...newFrames, ...prev]);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not extract frames.');
+    } finally {
+      setIsProcessing(false);
+    }
+  };
+
+  const handleDownloadZip = async () => {
+    if (frames.length === 0 || !file) return;
+    setIsZipping(true);
+    try {
+      const zip = new JSZip();
+      frames.forEach((f) => {
+        zip.file(f.name, f.blob);
+      });
+      const blob = await zip.generateAsync({
+        type: 'blob',
+        compression: 'DEFLATE',
+        compressionOptions: {level: 6},
+      });
+      triggerDownload(blob, `${getBaseName(file.name)}_frames.zip`);
+    } finally {
+      setIsZipping(false);
+    }
+  };
+
+  const totalBytes = frames.reduce((sum, f) => sum + f.blob.size, 0);
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-100">
+          Extract Frames
+        </h1>
+        <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
+          Capture crisp still frames at any playhead position or extract a sequence across a time range and download as a compact ZIP.
+        </p>
+      </div>
+
+      <MediaDropzone
+        accept="video/*,.mkv,.mov,.avi,.3gp"
+        kind="video"
+        label="Drop a video file to extract frames"
+        hint="Capture instant snapshots or batch extract compressed JPG, WebP, or lossless PNG frames"
+        file={file}
+        metadata={metadata}
+        onFileSelect={(f) => void handleFileSelect(f)}
+        onClear={() => {
+          setFile(null);
+          setMetadata(null);
+          clearFrames();
+          if (previewUrl) URL.revokeObjectURL(previewUrl);
+          setPreviewUrl(null);
+        }}
+      />
+
+      {file && previewUrl && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Player & Instant Snapshot */}
+          <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] overflow-hidden">
+            <div className="bg-slate-950 flex items-center justify-center p-2">
+              <video
+                ref={videoRef}
+                src={previewUrl}
+                controls
+                playsInline
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onLoadedMetadata={(e) => {
+                  const dur = e.currentTarget.duration;
+                  if (Number.isFinite(dur) && dur > 0) {
+                    setRangeEnd(Number(dur.toFixed(2)));
+                  }
+                }}
+                className="max-h-80 w-full rounded-lg object-contain"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 px-4 py-3">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => stepFrame(-1)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  1 Frame
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepFrame(1)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  1 Frame
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+                <span className="ml-1 font-mono text-xs text-slate-600 dark:text-slate-300">
+                  {formatTimecode(currentTime)}
+                </span>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => void captureCurrentFrame()}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                Capture Frame
+              </button>
+            </div>
+          </div>
+
+          {/* Batch Extraction Controls */}
+          <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Batch Sequence Extraction
+              </h2>
+              <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#0B0E14] p-1">
+                <button
+                  type="button"
+                  onClick={() => setBatchMode('interval')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    batchMode === 'interval'
+                      ? 'bg-white dark:bg-[#1A202C] text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Interval
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBatchMode('fps')}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    batchMode === 'fps'
+                      ? 'bg-white dark:bg-[#1A202C] text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  FPS Rate
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Start (sec)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={0.1}
+                  value={rangeStart}
+                  onChange={(e) => setRangeStart(Math.max(0, Number(e.target.value)))}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  End (sec)
+                </label>
+                <input
+                  type="number"
+                  min={0.1}
+                  step={0.1}
+                  value={rangeEnd}
+                  onChange={(e) => setRangeEnd(Math.max(0.1, Number(e.target.value)))}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {batchMode === 'interval' ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Every N Seconds
+                  </label>
+                  <input
+                    type="number"
+                    min={0.2}
+                    step={0.5}
+                    value={intervalSeconds}
+                    onChange={(e) => setIntervalSeconds(Math.max(0.2, Number(e.target.value)))}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Frames Per Second
+                  </label>
+                  <input
+                    type="number"
+                    min={0.5}
+                    max={30}
+                    step={0.5}
+                    value={fpsRate}
+                    onChange={(e) => setFpsRate(Math.max(0.5, Number(e.target.value)))}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Max Frames
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={120}
+                  value={maxFrames}
+                  onChange={(e) => setMaxFrames(Math.min(120, Math.max(1, Number(e.target.value))))}
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Frame Width
+                </label>
+                <select
+                  value={maxWidth}
+                  onChange={(e) =>
+                    setMaxWidth(e.target.value as '480' | '720' | '1080' | 'original')
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100"
+                >
+                  <option value="480">480 px (Smallest ZIP)</option>
+                  <option value="720">720 px (Compact HD)</option>
+                  <option value="1080">1080 px (Full HD)</option>
+                  <option value="original">Original Resolution</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                  Compression
+                </label>
+                <select
+                  disabled={imageFormat === 'png'}
+                  value={imageQuality}
+                  onChange={(e) =>
+                    setImageQuality(e.target.value as 'compact' | 'balanced' | 'high')
+                  }
+                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                >
+                  <option value="compact">Compact (Smallest)</option>
+                  <option value="balanced">Balanced (82%)</option>
+                  <option value="high">High (94%)</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+                Image Format
+              </label>
+              <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 dark:bg-[#0B0E14] p-1">
+                {(['jpg', 'webp', 'png'] as const).map((fmt) => (
+                  <button
+                    key={fmt}
+                    type="button"
+                    onClick={() => setImageFormat(fmt)}
+                    className={`rounded-md py-1.5 text-xs font-semibold uppercase transition-colors ${
+                      imageFormat === fmt
+                        ? 'bg-white dark:bg-[#1A202C] text-slate-900 dark:text-slate-100 shadow-xs'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
+                    {fmt}
+                  </button>
+                ))}
+              </div>
+              {imageFormat === 'png' && (
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  PNG is uncompressed lossless and creates much larger ZIP files than JPG or WebP.
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={isProcessing}
+              onClick={() => void handleBatchExtract()}
+              className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 dark:bg-slate-100 px-4 py-2.5 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 transition-opacity"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              {isProcessing ? 'Extracting Frames...' : 'Extract Batch Sequence'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <JobProgressBar
+        isProcessing={isProcessing}
+        progress={progress}
+        stageText={stageText}
+        error={error}
+        onCancel={() => {
+          ffmpegService.cancelActive();
+          setIsProcessing(false);
+        }}
+        onDismissError={() => setError(null)}
+      />
+
+      {frames.length > 0 && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm">
+              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                Captured Frames
+              </span>
+              <span className="text-slate-400" aria-hidden="true">·</span>
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                {frames.length} {frames.length === 1 ? 'frame' : 'frames'} · {formatBytes(totalBytes)} total
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={clearFrames}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear All
+              </button>
+              <button
+                type="button"
+                disabled={isZipping}
+                onClick={() => void handleDownloadZip()}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
+              >
+                <FolderArchive className="h-3.5 w-3.5" />
+                {isZipping ? 'Creating ZIP...' : 'Download All (ZIP)'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
+            {frames.map((frame) => (
+              <div
+                key={frame.id}
+                className="group rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0E14] overflow-hidden"
+              >
+                <button
+                  type="button"
+                  onClick={() => setLightboxFrame(frame)}
+                  className="block w-full aspect-video bg-slate-950 overflow-hidden"
+                >
+                  <img
+                    src={frame.url}
+                    alt={frame.name}
+                    className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-200"
+                  />
+                </button>
+                <div className="flex items-center justify-between gap-2 px-2.5 py-2">
+                  <div className="min-w-0">
+                    <p className="font-mono text-[11px] font-medium text-slate-800 dark:text-slate-200 truncate">
+                      {formatTimecode(frame.timestamp)}
+                    </p>
+                    <p className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                      {formatBytes(frame.blob.size)}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => triggerDownload(frame.blob, frame.name)}
+                      aria-label={`Download ${frame.name}`}
+                      className="rounded p-1 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        URL.revokeObjectURL(frame.url);
+                        setFrames((prev) => prev.filter((item) => item.id !== frame.id));
+                      }}
+                      aria-label={`Delete ${frame.name}`}
+                      className="rounded p-1 text-slate-400 hover:bg-red-500/10 hover:text-red-500"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {lightboxFrame && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          onClick={() => setLightboxFrame(null)}
+        >
+          <div
+            className="max-w-4xl w-full rounded-xl border border-slate-800 bg-[#12161F] overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+              <div className="text-xs text-slate-200 font-mono">
+                {lightboxFrame.name} · {formatTimecode(lightboxFrame.timestamp)}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => triggerDownload(lightboxFrame.blob, lightboxFrame.name)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLightboxFrame(null)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="bg-black flex items-center justify-center p-4">
+              <img
+                src={lightboxFrame.url}
+                alt={lightboxFrame.name}
+                className="max-h-[75vh] w-auto object-contain"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
