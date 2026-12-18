@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     name: Build Cutframe Studio APK
@@ -112,3 +115,19 @@ jobs:
           name: Cutframe-Studio-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
+
+      - name: Publish APK to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Cutframe-Studio.apk
+          TAG="v1.0.${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Cutframe-Studio.apk --clobber
+          else
+            gh release create "$TAG" Cutframe-Studio.apk \
+              --target "${GITHUB_SHA}" \
+              --title "Cutframe Studio $TAG" \
+              --notes "Offline Android APK built automatically from commit ${GITHUB_SHA}." \
+              --latest
+          fi
