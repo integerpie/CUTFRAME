@@ -30,9 +30,14 @@ export const CutTool: React.FC<CutToolProps> = ({
 }) => {
   const mediaRef = useRef<HTMLVideoElement | HTMLAudioElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
+  const draggingHandleRef = useRef<'start' | 'end' | 'seek' | null>(null);
+  const durationRef = useRef(0);
+  const startSecRef = useRef(0);
+  const endSecRef = useRef(0);
 
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState(false);
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [peaks, setPeaks] = useState<number[]>([]);
 
@@ -43,7 +48,11 @@ export const CutTool: React.FC<CutToolProps> = ({
 
   const [startSec, setStartSec] = useState(0);
   const [endSec, setEndSec] = useState(0);
-  const [draggingHandle, setDraggingHandle] = useState<'start' | 'end' | 'seek' | null>(null);
+  const [activeHandle, setActiveHandle] = useState<'start' | 'end' | 'seek' | null>(null);
+
+  durationRef.current = duration;
+  startSecRef.current = startSec;
+  endSecRef.current = endSec;
 
   const [cutAction, setCutAction] = useState<'keep' | 'remove'>('keep');
   const [precisionMode, setPrecisionMode] = useState<'fast' | 'accurate'>('accurate');
@@ -60,6 +69,7 @@ export const CutTool: React.FC<CutToolProps> = ({
     const url = URL.createObjectURL(selected);
     setFile(selected);
     setPreviewUrl(url);
+    setPreviewError(false);
     setResult(null);
     setError(null);
     setIsPlaying(false);
@@ -89,38 +99,78 @@ export const CutTool: React.FC<CutToolProps> = ({
     };
   }, [previewUrl]);
 
-  // Handle dragging on timeline
-  useEffect(() => {
-    if (!draggingHandle || duration <= 0) return;
+  const applyTimelineClientX = (clientX: number, handle: 'start' | 'end' | 'seek') => {
+    const rect = timelineRef.current?.getBoundingClientRect();
+    const dur = durationRef.current;
+    if (!rect || rect.width <= 0 || dur <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const t = Number((ratio * dur).toFixed(2));
+    const minGap = Math.min(0.2, dur * 0.05);
 
-    const updateFromClientX = (clientX: number) => {
-      const rect = timelineRef.current?.getBoundingClientRect();
-      if (!rect) return;
-      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-      const t = Number((ratio * duration).toFixed(2));
+    if (handle === 'start') {
+      const next = Math.min(t, Math.max(0, endSecRef.current - minGap));
+      startSecRef.current = next;
+      setStartSec(next);
+      setCurrentTime(next);
+      if (mediaRef.current) mediaRef.current.currentTime = next;
+    } else if (handle === 'end') {
+      const next = Math.max(t, Math.min(dur, startSecRef.current + minGap));
+      endSecRef.current = next;
+      setEndSec(next);
+      setCurrentTime(next);
+      if (mediaRef.current) mediaRef.current.currentTime = next;
+    } else {
+      setCurrentTime(t);
+      if (mediaRef.current) mediaRef.current.currentTime = t;
+    }
+  };
 
-      if (draggingHandle === 'start') {
-        setStartSec(Math.min(t, Math.max(0, endSec - 0.2)));
-      } else if (draggingHandle === 'end') {
-        setEndSec(Math.max(t, Math.min(duration, startSec + 0.2)));
-      } else if (draggingHandle === 'seek') {
-        setCurrentTime(t);
-        if (mediaRef.current) {
-          mediaRef.current.currentTime = t;
-        }
+  const handleTimelinePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const dur = durationRef.current;
+    if (rect.width <= 0 || dur <= 0) return;
+
+    const x = e.clientX - rect.left;
+    const startX = (startSecRef.current / dur) * rect.width;
+    const endX = (endSecRef.current / dur) * rect.width;
+    const distStart = Math.abs(x - startX);
+    const distEnd = Math.abs(x - endX);
+    const grabThreshold = 34;
+
+    let chosen: 'start' | 'end' | 'seek' = 'seek';
+    if (distStart <= grabThreshold || distEnd <= grabThreshold) {
+      chosen = distStart <= distEnd ? 'start' : 'end';
+    }
+
+    draggingHandleRef.current = chosen;
+    setActiveHandle(chosen);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture unsupported
+    }
+    applyTimelineClientX(e.clientX, chosen);
+  };
+
+  const handleTimelinePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handle = draggingHandleRef.current;
+    if (!handle) return;
+    e.preventDefault();
+    applyTimelineClientX(e.clientX, handle);
+  };
+
+  const handleTimelinePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingHandleRef.current) return;
+    draggingHandleRef.current = null;
+    setActiveHandle(null);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
       }
-    };
-
-    const onMove = (e: PointerEvent) => updateFromClientX(e.clientX);
-    const onUp = () => setDraggingHandle(null);
-
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    return () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-    };
-  }, [draggingHandle, duration, startSec, endSec]);
+    } catch {
+      // ignore
+    }
+  };
 
   const togglePlay = () => {
     const el = mediaRef.current;
@@ -419,23 +469,30 @@ export const CutTool: React.FC<CutToolProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="bg-slate-950 flex items-center justify-center p-2">
-                <video
-                  ref={mediaRef as React.RefObject<HTMLVideoElement>}
-                  src={previewUrl}
-                  playsInline
-                  onClick={togglePlay}
-                  onTimeUpdate={handleTimeUpdate}
-                  onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration;
-                    if (Number.isFinite(dur) && dur > 0) {
-                      setDuration(dur);
-                      setEndSec(dur);
-                    }
-                  }}
-                  onEnded={() => setIsPlaying(false)}
-                  className="max-h-72 w-full rounded-lg object-contain cursor-pointer"
-                />
+              <div className="bg-slate-950 flex items-center justify-center p-2 min-h-40">
+                {previewError ? (
+                  <p className="py-8 px-4 text-center text-xs text-slate-400">
+                    Preview unavailable for this codec on your device. You can still trim and export below.
+                  </p>
+                ) : (
+                  <video
+                    ref={mediaRef as React.RefObject<HTMLVideoElement>}
+                    src={previewUrl}
+                    playsInline
+                    onClick={togglePlay}
+                    onError={() => setPreviewError(true)}
+                    onTimeUpdate={handleTimeUpdate}
+                    onLoadedMetadata={(e) => {
+                      const dur = e.currentTarget.duration;
+                      if (Number.isFinite(dur) && dur > 0) {
+                        setDuration(dur);
+                        setEndSec((prev) => (prev <= 0 || prev > dur ? dur : prev));
+                      }
+                    }}
+                    onEnded={() => setIsPlaying(false)}
+                    className="max-h-72 w-full rounded-lg object-contain cursor-pointer"
+                  />
+                )}
               </div>
             )}
 
@@ -483,21 +540,17 @@ export const CutTool: React.FC<CutToolProps> = ({
             </div>
 
             {/* Interactive Waveform & Range Handles */}
-            <div className="px-4 pb-4 pt-2">
+            <div className="px-6 pb-4 pt-3">
               <div
                 ref={timelineRef}
-                onPointerDown={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                  const t = ratio * duration;
-                  setCurrentTime(t);
-                  if (mediaRef.current) mediaRef.current.currentTime = t;
-                  setDraggingHandle('seek');
-                }}
-                className="relative h-20 select-none rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#0B0E14] overflow-hidden cursor-crosshair"
+                onPointerDown={handleTimelinePointerDown}
+                onPointerMove={handleTimelinePointerMove}
+                onPointerUp={handleTimelinePointerEnd}
+                onPointerCancel={handleTimelinePointerEnd}
+                className="relative h-20 select-none touch-none rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#0B0E14] cursor-crosshair"
               >
                 {/* Waveform bars */}
-                <div className="absolute inset-0 flex items-center justify-between gap-0.5 px-2 pointer-events-none">
+                <div className="absolute inset-0 flex items-center justify-between gap-0.5 px-2 pointer-events-none overflow-hidden rounded-lg">
                   {(peaks.length > 0
                     ? peaks
                     : Array.from({length: 80}, (_, i) => 0.25 + ((i * 7) % 5) * 0.12)
@@ -514,8 +567,8 @@ export const CutTool: React.FC<CutToolProps> = ({
                 <div
                   className={`absolute top-0 bottom-0 pointer-events-none ${
                     cutAction === 'keep'
-                      ? 'bg-blue-500/20 border-y-2 border-blue-500/60'
-                      : 'bg-red-500/20 border-y-2 border-red-500/60'
+                      ? 'bg-blue-500/20 border-y-2 border-blue-500/70'
+                      : 'bg-red-500/20 border-y-2 border-red-500/70'
                   }`}
                   style={{
                     left: `${startPct}%`,
@@ -529,7 +582,7 @@ export const CutTool: React.FC<CutToolProps> = ({
                   style={{left: `${playheadPct}%`}}
                 />
 
-                {/* Start Handle */}
+                {/* Start Handle (48px touch target, 18px visual grip) */}
                 <div
                   role="slider"
                   aria-label="Trim start time"
@@ -537,17 +590,34 @@ export const CutTool: React.FC<CutToolProps> = ({
                   aria-valuemax={endSec}
                   aria-valuenow={startSec}
                   tabIndex={0}
+                  style={{left: `${startPct}%`}}
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    setDraggingHandle('start');
+                    draggingHandleRef.current = 'start';
+                    setActiveHandle('start');
+                    const container = timelineRef.current;
+                    if (container) {
+                      try {
+                        container.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                    }
                   }}
-                  style={{left: `calc(${startPct}% - 7px)`}}
-                  className="absolute top-0 bottom-0 w-3.5 cursor-ew-resize bg-blue-600 hover:bg-blue-500 flex items-center justify-center z-20 rounded-l-sm"
+                  className="absolute -top-1.5 -bottom-1.5 w-12 -translate-x-1/2 cursor-ew-resize flex items-center justify-center z-20 touch-none"
                 >
-                  <div className="h-6 w-0.5 bg-white/90 rounded-full" />
+                  <div
+                    className={`h-full w-4.5 rounded-md flex items-center justify-center shadow-md transition-colors ${
+                      activeHandle === 'start'
+                        ? 'bg-blue-500 ring-2 ring-blue-300/70'
+                        : 'bg-blue-600 hover:bg-blue-500'
+                    }`}
+                  >
+                    <div className="h-7 w-0.5 bg-white/95 rounded-full" />
+                  </div>
                 </div>
 
-                {/* End Handle */}
+                {/* End Handle (48px touch target, 18px visual grip) */}
                 <div
                   role="slider"
                   aria-label="Trim end time"
@@ -555,18 +625,35 @@ export const CutTool: React.FC<CutToolProps> = ({
                   aria-valuemax={duration}
                   aria-valuenow={endSec}
                   tabIndex={0}
+                  style={{left: `${endPct}%`}}
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    setDraggingHandle('end');
+                    draggingHandleRef.current = 'end';
+                    setActiveHandle('end');
+                    const container = timelineRef.current;
+                    if (container) {
+                      try {
+                        container.setPointerCapture(e.pointerId);
+                      } catch {
+                        // ignore
+                      }
+                    }
                   }}
-                  style={{left: `calc(${endPct}% - 7px)`}}
-                  className="absolute top-0 bottom-0 w-3.5 cursor-ew-resize bg-blue-600 hover:bg-blue-500 flex items-center justify-center z-20 rounded-r-sm"
+                  className="absolute -top-1.5 -bottom-1.5 w-12 -translate-x-1/2 cursor-ew-resize flex items-center justify-center z-20 touch-none"
                 >
-                  <div className="h-6 w-0.5 bg-white/90 rounded-full" />
+                  <div
+                    className={`h-full w-4.5 rounded-md flex items-center justify-center shadow-md transition-colors ${
+                      activeHandle === 'end'
+                        ? 'bg-blue-500 ring-2 ring-blue-300/70'
+                        : 'bg-blue-600 hover:bg-blue-500'
+                    }`}
+                  >
+                    <div className="h-7 w-0.5 bg-white/95 rounded-full" />
+                  </div>
                 </div>
               </div>
 
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-500 dark:text-slate-400">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-slate-500 dark:text-slate-400">
                 <span>In: {formatTimecode(startSec)}</span>
                 <span>
                   {cutAction === 'keep' ? 'Output Length' : 'Removed Segment'}:{' '}

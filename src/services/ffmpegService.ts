@@ -129,7 +129,23 @@ class FFmpegEngineService {
     if (source instanceof Uint8Array) {
       return source.slice();
     }
-    return fetchFile(source);
+    try {
+      const buf = await source.arrayBuffer();
+      return new Uint8Array(buf);
+    } catch {
+      try {
+        const buf = await new Response(source).arrayBuffer();
+        return new Uint8Array(buf);
+      } catch {
+        try {
+          return await fetchFile(source);
+        } catch {
+          throw new Error(
+            'Could not read this file from device storage. On Android, try selecting it from Downloads or File Manager instead of a cloud app.'
+          );
+        }
+      }
+    }
   }
 
   private async executeInternal({
@@ -174,9 +190,21 @@ class FFmpegEngineService {
       }
 
       onProgress?.(12, 'Running media pipeline...');
-      const exitCode = await ff.exec(args);
+      let exitCode = 1;
+      try {
+        exitCode = await ff.exec(args);
+      } catch (execErr) {
+        const execMsg = execErr instanceof Error ? execErr.message : String(execErr);
+        if (/abort|memory access out of bounds|wasm/i.test(execMsg)) {
+          this.cancelActive();
+        }
+        throw execErr;
+      }
       if (exitCode !== 0) {
         const tail = this.lastLogs.slice(-6).join(' | ');
+        if (/Aborted\(/i.test(tail)) {
+          this.cancelActive();
+        }
         throw new Error(tail || `Media processor exited with code ${exitCode}`);
       }
 
@@ -190,10 +218,12 @@ class FFmpegEngineService {
     } finally {
       ff.off('log', handleLog);
       ff.off('progress', handleProgress);
-      for (const name of writtenInputs) {
-        await ff.deleteFile(name).catch(() => undefined);
+      if (this.ffmpeg === ff) {
+        for (const name of writtenInputs) {
+          await ff.deleteFile(name).catch(() => undefined);
+        }
+        await ff.deleteFile(outputName).catch(() => undefined);
       }
-      await ff.deleteFile(outputName).catch(() => undefined);
     }
   }
 
@@ -246,9 +276,21 @@ class FFmpegEngineService {
       }
 
       onProgress?.(12, 'Decoding frames...');
-      const exitCode = await ff.exec(args);
+      let exitCode = 1;
+      try {
+        exitCode = await ff.exec(args);
+      } catch (execErr) {
+        const execMsg = execErr instanceof Error ? execErr.message : String(execErr);
+        if (/abort|memory access out of bounds|wasm/i.test(execMsg)) {
+          this.cancelActive();
+        }
+        throw execErr;
+      }
       if (exitCode !== 0) {
         const tail = this.lastLogs.slice(-6).join(' | ');
+        if (/Aborted\(/i.test(tail)) {
+          this.cancelActive();
+        }
         throw new Error(tail || `Frame extraction failed with code ${exitCode}`);
       }
 

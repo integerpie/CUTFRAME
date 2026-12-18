@@ -94,6 +94,21 @@ export function detectMediaKind(file: File): 'video' | 'audio' | 'image' | 'unkn
   return 'unknown';
 }
 
+export async function snapshotFileForNative(file: File): Promise<File> {
+  if (!Capacitor.isNativePlatform()) return file;
+  // Avoid copying huge files into RAM, but stabilize normal clips against Android content:// revocation
+  if (file.size > 180 * 1024 * 1024) return file;
+  try {
+    const buf = await file.arrayBuffer();
+    return new File([buf], file.name, {
+      type: file.type || mimeForExtension(getFileExtension(file.name)),
+      lastModified: file.lastModified || Date.now(),
+    });
+  } catch {
+    return file;
+  }
+}
+
 export async function probeMediaFile(file: File): Promise<MediaMetadata> {
   const kind = detectMediaKind(file);
   const base: MediaMetadata = {

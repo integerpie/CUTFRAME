@@ -1,7 +1,7 @@
 import React, {useRef, useState} from 'react';
 import {Film, Image as ImageIcon, Music, Upload} from 'lucide-react';
 import {MediaMetadata} from '../types/media';
-import {formatBytes, formatDurationShort} from '../utils/media';
+import {formatBytes, formatDurationShort, snapshotFileForNative} from '../utils/media';
 
 interface MediaDropzoneProps {
   accept: string;
@@ -31,7 +31,8 @@ export const MediaDropzone: React.FC<MediaDropzoneProps> = ({
 
   const handleFiles = (files: FileList | null) => {
     if (files && files[0]) {
-      onFileSelect(files[0]);
+      const picked = files[0];
+      void snapshotFileForNative(picked).then((stable) => onFileSelect(stable));
     }
   };
 

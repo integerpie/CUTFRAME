@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Film,
   FolderArchive,
   Layers,
   Trash2,
@@ -34,9 +35,11 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   onConsumeIncoming,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const cancelFallbackRef = useRef(false);
 
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState(false);
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
 
@@ -75,6 +78,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
     const url = URL.createObjectURL(selected);
     setFile(selected);
     setPreviewUrl(url);
+    setPreviewError(false);
     setCurrentTime(0);
     setError(null);
 
@@ -150,18 +154,124 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
     setFrames((prev) => [item, ...prev]);
   };
 
-  const handleBatchExtract = async () => {
-    if (!file) return;
-    setIsProcessing(true);
-    setProgress(2);
-    setStageText('Starting frame extraction...');
-    setError(null);
+  const extractFramesWithVideoElement = async (
+    sourceUrl: string,
+    sourceName: string,
+    safeStart: number,
+    safeEnd: number,
+    stepSec: number,
+    capCount: number | null
+  ): Promise<ExtractedFrame[]> => {
+    setStageText('Using device hardware decoder...');
+    setProgress(4);
 
-    const inputVirtual = sanitizeVirtualName(file.name, 'video');
-    const safeStart = Math.max(0, rangeStart);
-    const safeEnd = rangeEnd > safeStart ? rangeEnd : safeStart + 10;
-    const duration = Math.max(0.1, safeEnd - safeStart);
+    const probeVideo = document.createElement('video');
+    probeVideo.muted = true;
+    probeVideo.playsInline = true;
+    probeVideo.preload = 'auto';
+    probeVideo.src = sourceUrl;
 
+    await new Promise<void>((resolve, reject) => {
+      const timeout = window.setTimeout(
+        () => reject(new Error('Device decoder timed out loading this video.')),
+        10000
+      );
+      probeVideo.onloadeddata = () => {
+        window.clearTimeout(timeout);
+        resolve();
+      };
+      probeVideo.onerror = () => {
+        window.clearTimeout(timeout);
+        reject(new Error('This video codec cannot be decoded on this device.'));
+      };
+    });
+
+    if (probeVideo.videoWidth === 0 || probeVideo.videoHeight === 0) {
+      throw new Error('Could not read video dimensions.');
+    }
+
+    let targetW = probeVideo.videoWidth;
+    let targetH = probeVideo.videoHeight;
+    if (maxWidth !== 'original') {
+      const cap = Number(maxWidth);
+      if (targetW > cap) {
+        const ratio = cap / targetW;
+        targetW = cap;
+        targetH = Math.round(targetH * ratio);
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Could not create image canvas.');
+
+    const actualEnd =
+      Number.isFinite(probeVideo.duration) && probeVideo.duration > 0
+        ? Math.min(safeEnd, probeVideo.duration)
+        : safeEnd;
+
+    const timestamps: number[] = [];
+    for (let t = safeStart; t < actualEnd; t += stepSec) {
+      timestamps.push(Number(t.toFixed(3)));
+      if (capCount !== null && timestamps.length >= capCount) break;
+    }
+    if (timestamps.length === 0) timestamps.push(safeStart);
+
+    const mime = mimeForExtension(imageFormat);
+    const base = getBaseName(sourceName);
+    const padLen = Math.max(3, String(timestamps.length).length);
+    const extracted: ExtractedFrame[] = [];
+
+    for (let i = 0; i < timestamps.length; i++) {
+      if (cancelFallbackRef.current) break;
+      const t = timestamps[i];
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => resolve(), 1500);
+        const onSeeked = () => {
+          window.clearTimeout(timer);
+          probeVideo.removeEventListener('seeked', onSeeked);
+          resolve();
+        };
+        probeVideo.addEventListener('seeked', onSeeked);
+        probeVideo.currentTime = Math.min(t, Math.max(0, (probeVideo.duration || t) - 0.01));
+      });
+
+      ctx.drawImage(probeVideo, 0, 0, targetW, targetH);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob(resolve, mime, imageFormat === 'png' ? undefined : qualityDecimal)
+      );
+      if (blob) {
+        extracted.push({
+          id: crypto.randomUUID(),
+          name: `${base}_${String(i + 1).padStart(padLen, '0')}.${imageFormat}`,
+          timestamp: t,
+          url: URL.createObjectURL(blob),
+          blob,
+          width: targetW,
+          height: targetH,
+        });
+      }
+
+      if (i % 2 === 0 || i === timestamps.length - 1) {
+        const pct = Math.min(99, Math.round(((i + 1) / timestamps.length) * 100));
+        setProgress(pct);
+        setStageText(`Extracting via device decoder (${i + 1}/${timestamps.length})...`);
+      }
+    }
+
+    probeVideo.src = '';
+    return extracted;
+  };
+
+  const buildExtractionArgs = (
+    inputVirtual: string,
+    safeStart: number,
+    duration: number,
+    reachesEof: boolean,
+    seekMode: 'none' | 'input' | 'output'
+  ): string[] => {
     const vfParts: string[] = [];
     if (batchMode === 'interval') {
       vfParts.push(`fps=1/${Math.max(0.1, intervalSeconds)}`);
@@ -172,30 +282,26 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
       vfParts.push(`scale='min(${maxWidth},iw)':-2:flags=lanczos`);
     }
 
-    const args: string[] = [
-      '-ss',
-      safeStart.toFixed(3),
-      '-i',
-      inputVirtual,
-    ];
-
-    const reachesEof = Boolean(metadata?.duration && safeEnd >= metadata.duration - 0.05);
+    const args: string[] = [];
+    if (seekMode === 'input' && safeStart > 0.05) {
+      args.push('-ss', safeStart.toFixed(3));
+    }
+    args.push('-i', inputVirtual);
+    if (seekMode === 'output' && safeStart > 0.05) {
+      args.push('-ss', safeStart.toFixed(3));
+    }
     if (!reachesEof) {
       args.push('-t', duration.toFixed(3));
     }
-
     if (vfParts.length > 0) {
       args.push('-vf', vfParts.join(','));
     }
-
     if (batchMode === 'all') {
       args.push('-vsync', '0');
     }
-
     if (limitFrames) {
       args.push('-frames:v', String(Math.max(1, Math.round(maxFrames))));
     }
-
     if (imageFormat === 'jpg') {
       const qv = imageQuality === 'compact' ? '8' : imageQuality === 'balanced' ? '5' : '2';
       args.push('-q:v', qv);
@@ -206,10 +312,27 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
       args.push('-compression_level', '9');
     }
     args.push(`frame_%05d.${imageFormat}`);
+    return args;
+  };
 
-    try {
-      const files = await ffmpegService.runMultiOutputJob({
-        args,
+  const handleBatchExtract = async () => {
+    if (!file) return;
+    cancelFallbackRef.current = false;
+    setIsProcessing(true);
+    setProgress(2);
+    setStageText('Starting frame extraction...');
+    setError(null);
+
+    const inputVirtual = sanitizeVirtualName(file.name, 'video');
+    const safeStart = Math.max(0, rangeStart);
+    const safeEnd = rangeEnd > safeStart ? rangeEnd : safeStart + 10;
+    const duration = Math.max(0.1, safeEnd - safeStart);
+    const reachesEof = Boolean(metadata?.duration && safeEnd >= metadata.duration - 0.05);
+    const initialSeekMode: 'none' | 'input' = safeStart > 0.05 ? 'input' : 'none';
+
+    const runFFmpegAttempt = (seekMode: 'none' | 'input' | 'output') =>
+      ffmpegService.runMultiOutputJob({
+        args: buildExtractionArgs(inputVirtual, safeStart, duration, reachesEof, seekMode),
         inputs: [{name: inputVirtual, source: file}],
         listDirPrefix: 'frame_',
         expectedDuration: duration,
@@ -218,6 +341,72 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
           setStageText(msg);
         },
       });
+
+    try {
+      let files: Array<{name: string; data: Uint8Array}>;
+      try {
+        files = await runFFmpegAttempt(initialSeekMode);
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : '';
+        const isCodecOrSeekError =
+          /missing sequence header|invalid data|decoder.*not found|error while decoding|cannot determine format|aborted/i.test(
+            msg
+          );
+
+        if (isCodecOrSeekError && safeStart > 0.05) {
+          setStageText('Retrying with accurate decode seek...');
+          try {
+            files = await runFFmpegAttempt('output');
+          } catch (retryErr) {
+            if (previewUrl && !previewError && !cancelFallbackRef.current) {
+              const fallbackStep =
+                batchMode === 'interval'
+                  ? Math.max(0.1, intervalSeconds)
+                  : batchMode === 'fps'
+                    ? 1 / Math.max(0.1, fpsRate)
+                    : 1 / 24;
+              const fallbackFrames = await extractFramesWithVideoElement(
+                previewUrl,
+                file.name,
+                safeStart,
+                safeEnd,
+                fallbackStep,
+                limitFrames ? Math.max(1, Math.round(maxFrames)) : null
+              );
+              if (fallbackFrames.length === 0) {
+                throw retryErr;
+              }
+              setFrames((prev) => [...fallbackFrames, ...prev]);
+              setPage(1);
+              return;
+            }
+            throw retryErr;
+          }
+        } else if (isCodecOrSeekError && previewUrl && !previewError && !cancelFallbackRef.current) {
+          const fallbackStep =
+            batchMode === 'interval'
+              ? Math.max(0.1, intervalSeconds)
+              : batchMode === 'fps'
+                ? 1 / Math.max(0.1, fpsRate)
+                : 1 / 24;
+          const fallbackFrames = await extractFramesWithVideoElement(
+            previewUrl,
+            file.name,
+            safeStart,
+            safeEnd,
+            fallbackStep,
+            limitFrames ? Math.max(1, Math.round(maxFrames)) : null
+          );
+          if (fallbackFrames.length === 0) {
+            throw firstErr;
+          }
+          setFrames((prev) => [...fallbackFrames, ...prev]);
+          setPage(1);
+          return;
+        } else {
+          throw firstErr;
+        }
+      }
 
       const mime = mimeForExtension(imageFormat);
       const stepSec =
@@ -249,7 +438,16 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
         setPage(1);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not extract frames.');
+      if (!cancelFallbackRef.current) {
+        const msg = err instanceof Error ? err.message : 'Could not extract frames.';
+        if (/missing sequence header/i.test(msg)) {
+          setError(
+            'This video uses an AV1 format that the offline decoder cannot read. Try converting it to MP4 (H.264) first, or pick a standard MP4 clip.'
+          );
+        } else {
+          setError(msg);
+        }
+      }
     } finally {
       setIsProcessing(false);
     }
@@ -313,21 +511,34 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Player & Instant Snapshot */}
           <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] overflow-hidden">
-            <div className="bg-slate-950 flex items-center justify-center p-2">
-              <video
-                ref={videoRef}
-                src={previewUrl}
-                controls
-                playsInline
-                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                onLoadedMetadata={(e) => {
-                  const dur = e.currentTarget.duration;
-                  if (Number.isFinite(dur) && dur > 0) {
-                    setRangeEnd(Number(dur.toFixed(2)));
-                  }
-                }}
-                className="max-h-80 w-full rounded-lg object-contain"
-              />
+            <div className="bg-slate-950 flex items-center justify-center p-2 min-h-44">
+              {previewError ? (
+                <div className="flex flex-col items-center justify-center gap-2 py-8 px-4 text-center">
+                  <Film className="h-8 w-8 text-slate-500" />
+                  <p className="text-xs font-medium text-slate-300">
+                    Preview unavailable for this video codec on your device.
+                  </p>
+                  <p className="text-[11px] text-slate-500 max-w-xs">
+                    You can still try Batch Extraction below, or convert it to MP4 first.
+                  </p>
+                </div>
+              ) : (
+                <video
+                  ref={videoRef}
+                  src={previewUrl}
+                  controls
+                  playsInline
+                  onError={() => setPreviewError(true)}
+                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setRangeEnd(Number(dur.toFixed(2)));
+                    }
+                  }}
+                  className="max-h-80 w-full rounded-lg object-contain"
+                />
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 px-4 py-3">
@@ -594,6 +805,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
         stageText={stageText}
         error={error}
         onCancel={() => {
+          cancelFallbackRef.current = true;
           ffmpegService.cancelActive();
           setIsProcessing(false);
         }}
