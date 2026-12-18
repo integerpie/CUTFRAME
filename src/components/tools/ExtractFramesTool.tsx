@@ -40,7 +40,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
 
-  const [batchMode, setBatchMode] = useState<'interval' | 'fps'>('interval');
+  const [batchMode, setBatchMode] = useState<'all' | 'interval' | 'fps'>('all');
   const [intervalSeconds, setIntervalSeconds] = useState(2);
   const [fpsRate, setFpsRate] = useState(1);
   const [rangeStart, setRangeStart] = useState(0);
@@ -48,9 +48,11 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   const [imageFormat, setImageFormat] = useState<'jpg' | 'webp' | 'png'>('jpg');
   const [maxWidth, setMaxWidth] = useState<'480' | '720' | '1080' | 'original'>('720');
   const [imageQuality, setImageQuality] = useState<'compact' | 'balanced' | 'high'>('balanced');
-  const [maxFrames, setMaxFrames] = useState(24);
+  const [limitFrames, setLimitFrames] = useState(false);
+  const [maxFrames, setMaxFrames] = useState(120);
 
   const [frames, setFrames] = useState<ExtractedFrame[]>([]);
+  const [page, setPage] = useState(1);
   const [lightboxFrame, setLightboxFrame] = useState<ExtractedFrame | null>(null);
 
   const [isProcessing, setIsProcessing] = useState(false);
@@ -59,9 +61,12 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [isZipping, setIsZipping] = useState(false);
 
+  const FRAMES_PER_PAGE = 60;
+
   const clearFrames = () => {
     frames.forEach((f) => URL.revokeObjectURL(f.url));
     setFrames([]);
+    setPage(1);
   };
 
   const handleFileSelect = async (selected: File) => {
@@ -155,30 +160,41 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
     const inputVirtual = sanitizeVirtualName(file.name, 'video');
     const safeStart = Math.max(0, rangeStart);
     const safeEnd = rangeEnd > safeStart ? rangeEnd : safeStart + 10;
-    const duration = Math.max(0.2, safeEnd - safeStart);
+    const duration = Math.max(0.1, safeEnd - safeStart);
 
-    const vfFps =
-      batchMode === 'interval'
-        ? `fps=1/${Math.max(0.2, intervalSeconds)}`
-        : `fps=${Math.max(0.2, fpsRate)}`;
-
-    const vfParts = [vfFps];
+    const vfParts: string[] = [];
+    if (batchMode === 'interval') {
+      vfParts.push(`fps=1/${Math.max(0.1, intervalSeconds)}`);
+    } else if (batchMode === 'fps') {
+      vfParts.push(`fps=${Math.max(0.1, fpsRate)}`);
+    }
     if (maxWidth !== 'original') {
       vfParts.push(`scale='min(${maxWidth},iw)':-2:flags=lanczos`);
     }
 
-    const args = [
+    const args: string[] = [
       '-ss',
       safeStart.toFixed(3),
       '-i',
       inputVirtual,
-      '-t',
-      duration.toFixed(3),
-      '-vf',
-      vfParts.join(','),
-      '-frames:v',
-      String(Math.max(1, Math.min(120, maxFrames))),
     ];
+
+    const reachesEof = Boolean(metadata?.duration && safeEnd >= metadata.duration - 0.05);
+    if (!reachesEof) {
+      args.push('-t', duration.toFixed(3));
+    }
+
+    if (vfParts.length > 0) {
+      args.push('-vf', vfParts.join(','));
+    }
+
+    if (batchMode === 'all') {
+      args.push('-vsync', '0');
+    }
+
+    if (limitFrames) {
+      args.push('-frames:v', String(Math.max(1, Math.round(maxFrames))));
+    }
 
     if (imageFormat === 'jpg') {
       const qv = imageQuality === 'compact' ? '8' : imageQuality === 'balanced' ? '5' : '2';
@@ -189,7 +205,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
     } else {
       args.push('-compression_level', '9');
     }
-    args.push(`frame_%04d.${imageFormat}`);
+    args.push(`frame_%05d.${imageFormat}`);
 
     try {
       const files = await ffmpegService.runMultiOutputJob({
@@ -204,14 +220,20 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
       });
 
       const mime = mimeForExtension(imageFormat);
-      const stepSec = batchMode === 'interval' ? intervalSeconds : 1 / fpsRate;
+      const stepSec =
+        batchMode === 'interval'
+          ? intervalSeconds
+          : batchMode === 'fps'
+            ? 1 / fpsRate
+            : duration / Math.max(1, files.length);
       const base = getBaseName(file.name);
+      const padLen = Math.max(3, String(files.length).length);
       const newFrames: ExtractedFrame[] = files.map((entry, idx) => {
         const blob = new Blob([new Uint8Array(entry.data)], {type: mime});
         const ts = safeStart + idx * stepSec;
         return {
           id: crypto.randomUUID(),
-          name: `${base}_${String(idx + 1).padStart(3, '0')}.${imageFormat}`,
+          name: `${base}_${String(idx + 1).padStart(padLen, '0')}.${imageFormat}`,
           timestamp: ts,
           url: URL.createObjectURL(blob),
           blob,
@@ -224,6 +246,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
         setError('No frames matched that time range or interval.');
       } else {
         setFrames((prev) => [...newFrames, ...prev]);
+        setPage(1);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not extract frames.');
@@ -240,10 +263,11 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
       frames.forEach((f) => {
         zip.file(f.name, f.blob);
       });
+      const useDeflate = imageFormat === 'png';
       const blob = await zip.generateAsync({
         type: 'blob',
-        compression: 'DEFLATE',
-        compressionOptions: {level: 6},
+        compression: useDeflate ? 'DEFLATE' : 'STORE',
+        ...(useDeflate ? {compressionOptions: {level: 6}} : {}),
       });
       triggerDownload(blob, `${getBaseName(file.name)}_frames.zip`);
     } finally {
@@ -252,6 +276,10 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   };
 
   const totalBytes = frames.reduce((sum, f) => sum + f.blob.size, 0);
+  const totalPages = Math.max(1, Math.ceil(frames.length / FRAMES_PER_PAGE));
+  const safePage = Math.min(page, totalPages);
+  const pageStartIndex = (safePage - 1) * FRAMES_PER_PAGE;
+  const visibleFrames = frames.slice(pageStartIndex, pageStartIndex + FRAMES_PER_PAGE);
 
   return (
     <div className="space-y-6">
@@ -338,11 +366,25 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
 
           {/* Batch Extraction Controls */}
           <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] p-5 space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Batch Sequence Extraction
+                Batch Extraction
               </h2>
               <div className="flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#0B0E14] p-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchMode('all');
+                    setLimitFrames(false);
+                  }}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    batchMode === 'all'
+                      ? 'bg-white dark:bg-[#1A202C] text-slate-900 dark:text-slate-100 shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  All Frames
+                </button>
                 <button
                   type="button"
                   onClick={() => setBatchMode('interval')}
@@ -396,17 +438,26 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                 />
               </div>
 
-              {batchMode === 'interval' ? (
+              {batchMode === 'all' ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
+                    Capture Rate
+                  </label>
+                  <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Every Video Frame
+                  </div>
+                </div>
+              ) : batchMode === 'interval' ? (
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                     Every N Seconds
                   </label>
                   <input
                     type="number"
-                    min={0.2}
+                    min={0.1}
                     step={0.5}
                     value={intervalSeconds}
-                    onChange={(e) => setIntervalSeconds(Math.max(0.2, Number(e.target.value)))}
+                    onChange={(e) => setIntervalSeconds(Math.max(0.1, Number(e.target.value)))}
                     className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
                   />
                 </div>
@@ -418,7 +469,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                   <input
                     type="number"
                     min={0.5}
-                    max={30}
+                    max={120}
                     step={0.5}
                     value={fpsRate}
                     onChange={(e) => setFpsRate(Math.max(0.5, Number(e.target.value)))}
@@ -428,17 +479,32 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
               )}
 
               <div>
-                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
-                  Max Frames
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={maxFrames}
-                  onChange={(e) => setMaxFrames(Math.min(120, Math.max(1, Number(e.target.value))))}
-                  className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
-                />
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Frame Limit
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setLimitFrames((v) => !v)}
+                    className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {limitFrames ? 'Unlimited' : 'Set Cap'}
+                  </button>
+                </div>
+                {limitFrames ? (
+                  <input
+                    type="number"
+                    min={1}
+                    max={100000}
+                    value={maxFrames}
+                    onChange={(e) => setMaxFrames(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                ) : (
+                  <div className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-[#0B0E14] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-300">
+                    No Limit (All)
+                  </div>
+                )}
               </div>
 
               <div>
@@ -512,7 +578,11 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
               className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-900 dark:bg-slate-100 px-4 py-2.5 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-50 transition-opacity"
             >
               <Layers className="h-3.5 w-3.5" />
-              {isProcessing ? 'Extracting Frames...' : 'Extract Batch Sequence'}
+              {isProcessing
+                ? 'Extracting Frames...'
+                : batchMode === 'all' && !limitFrames
+                  ? 'Extract All Frames'
+                  : 'Extract Batch Sequence'}
             </button>
           </div>
         </div>
@@ -559,13 +629,13 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                 className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50 transition-colors"
               >
                 <FolderArchive className="h-3.5 w-3.5" />
-                {isZipping ? 'Creating ZIP...' : 'Download All (ZIP)'}
+                {isZipping ? 'Creating ZIP...' : `Download All (${frames.length} ZIP)`}
               </button>
             </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3">
-            {frames.map((frame) => (
+            {visibleFrames.map((frame) => (
               <div
                 key={frame.id}
                 className="group rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-[#0B0E14] overflow-hidden"
@@ -578,6 +648,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                   <img
                     src={frame.url}
                     alt={frame.name}
+                    loading="lazy"
                     className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-200"
                   />
                 </button>
@@ -615,6 +686,37 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
               </div>
             ))}
           </div>
+
+          {totalPages > 1 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                Showing {pageStartIndex + 1}–{Math.min(pageStartIndex + FRAMES_PER_PAGE, frames.length)} of {frames.length} frames
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Prev
+                </button>
+                <span className="font-mono text-xs text-slate-600 dark:text-slate-300">
+                  Page {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 transition-colors"
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

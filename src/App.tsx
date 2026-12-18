@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import {OfflineBanner} from './components/OfflineBanner';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {SaveToast} from './components/SaveToast';
 import {ConvertTool} from './components/tools/ConvertTool';
 import {CutTool} from './components/tools/CutTool';
 import {ExtractFramesTool} from './components/tools/ExtractFramesTool';
@@ -288,6 +289,7 @@ export default function App() {
       </footer>
 
       <OfflineBanner />
+      <SaveToast />
     </div>
   );
 }

@@ -265,6 +265,10 @@ class FFmpegEngineService {
         if (raw instanceof Uint8Array) {
           results.push({name: entry.name, data: raw});
         }
+        if (matched.length > 40 && i % 25 === 0) {
+          const collectPct = 96 + Math.round(((i + 1) / matched.length) * 3);
+          onProgress?.(collectPct, `Collecting frames (${i + 1}/${matched.length})...`);
+        }
       }
       onProgress?.(100, `Extracted ${results.length} frames`);
       return results;

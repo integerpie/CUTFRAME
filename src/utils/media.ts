@@ -3,6 +3,21 @@ import {Directory, Filesystem} from '@capacitor/filesystem';
 import {Share} from '@capacitor/share';
 import {MediaMetadata} from '../types/media';
 
+export interface NativeSaveEventDetail {
+  id: string;
+  status: 'saving' | 'saved' | 'error';
+  filename: string;
+  locationLabel?: string;
+  uri?: string;
+  errorMessage?: string;
+}
+
+export const NATIVE_SAVE_EVENT = 'cutframe:native-save';
+
+function emitSaveEvent(detail: NativeSaveEventDetail): void {
+  window.dispatchEvent(new CustomEvent<NativeSaveEventDetail>(NATIVE_SAVE_EVENT, {detail}));
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB'];
@@ -157,7 +172,6 @@ export async function probeMediaFile(file: File): Promise<MediaMetadata> {
 }
 
 export async function extractAudioPeaks(file: File, barCount = 120): Promise<number[]> {
-  // Skip decoding huge files in AudioContext to keep memory snappy
   if (file.size > 180 * 1024 * 1024) {
     return [];
   }
@@ -211,52 +225,113 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+async function saveNativeBlob(
+  blob: Blob,
+  filename: string
+): Promise<{uri: string; locationLabel: string; savedFilename: string}> {
+  const base64Data = await blobToBase64(blob);
+  const ext = getFileExtension(filename);
+  const base = getBaseName(filename);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(11, 19);
+  const uniqueName = ext ? `${base}_${stamp}.${ext}` : `${base}_${stamp}`;
+
+  const candidates: Array<{
+    directory: Directory;
+    path: string;
+    label: string;
+    name: string;
+  }> = [
+    {
+      directory: Directory.Documents,
+      path: `Cutframe/${filename}`,
+      label: `Documents/Cutframe/${filename}`,
+      name: filename,
+    },
+    {
+      directory: Directory.Documents,
+      path: `Cutframe/${uniqueName}`,
+      label: `Documents/Cutframe/${uniqueName}`,
+      name: uniqueName,
+    },
+    {
+      directory: Directory.ExternalStorage,
+      path: `Download/Cutframe/${uniqueName}`,
+      label: `Download/Cutframe/${uniqueName}`,
+      name: uniqueName,
+    },
+    {
+      directory: Directory.Data,
+      path: `Cutframe/${uniqueName}`,
+      label: `App Storage/Cutframe/${uniqueName}`,
+      name: uniqueName,
+    },
+  ];
+
+  let lastError: unknown = null;
+  for (const candidate of candidates) {
+    try {
+      const res = await Filesystem.writeFile({
+        path: candidate.path,
+        data: base64Data,
+        directory: candidate.directory,
+        recursive: true,
+      });
+      return {
+        uri: res.uri,
+        locationLabel: candidate.label,
+        savedFilename: candidate.name,
+      };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error ? lastError : new Error('Could not write file to device storage.');
+}
+
+export async function shareNativeBlob(blob: Blob, filename: string): Promise<void> {
+  const base64Data = await blobToBase64(blob);
+  const res = await Filesystem.writeFile({
+    path: filename,
+    data: base64Data,
+    directory: Directory.Cache,
+    recursive: true,
+  });
+  await Share.share({
+    title: filename,
+    url: res.uri,
+    dialogTitle: `Share ${filename}`,
+  });
+}
+
 export function triggerDownload(blobOrUrl: Blob | string, filename: string): void {
   if (Capacitor.isNativePlatform() && blobOrUrl instanceof Blob) {
+    const id = crypto.randomUUID();
+    emitSaveEvent({
+      id,
+      status: 'saving',
+      filename,
+    });
+
     void (async () => {
       try {
-        const base64Data = await blobToBase64(blobOrUrl);
-        let savedUri: string | null = null;
-
-        try {
-          const res = await Filesystem.writeFile({
-            path: `Cutframe/${filename}`,
-            data: base64Data,
-            directory: Directory.Documents,
-            recursive: true,
-          });
-          savedUri = res.uri;
-        } catch {
-          const res = await Filesystem.writeFile({
-            path: filename,
-            data: base64Data,
-            directory: Directory.Cache,
-            recursive: true,
-          });
-          savedUri = res.uri;
-        }
-
-        if (savedUri) {
-          await Share.share({
-            title: filename,
-            url: savedUri,
-            dialogTitle: `Save or share ${filename}`,
-          });
-          return;
-        }
-      } catch {
-        // Fall through to standard anchor download if native share fails
+        const saved = await saveNativeBlob(blobOrUrl, filename);
+        emitSaveEvent({
+          id,
+          status: 'saved',
+          filename: saved.savedFilename,
+          locationLabel: saved.locationLabel,
+          uri: saved.uri,
+        });
+      } catch (err) {
+        emitSaveEvent({
+          id,
+          status: 'error',
+          filename,
+          errorMessage:
+            err instanceof Error ? err.message : 'Storage permission denied by Android.',
+        });
       }
-
-      const fallbackUrl = URL.createObjectURL(blobOrUrl);
-      const a = document.createElement('a');
-      a.href = fallbackUrl;
-      a.download = filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(fallbackUrl), 5000);
     })();
     return;
   }

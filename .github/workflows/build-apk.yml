@@ -60,8 +60,27 @@ jobs:
                 "<application",
                 "<application\n        android:largeHeap=\"true\""
               );
-              fs.writeFileSync(manifestPath, manifest);
             }
+            if (!manifest.includes("android:requestLegacyExternalStorage")) {
+              manifest = manifest.replace(
+                "<application",
+                "<application\n        android:requestLegacyExternalStorage=\"true\""
+              );
+            }
+            const perms = [];
+            if (!manifest.includes("android.permission.READ_EXTERNAL_STORAGE")) {
+              perms.push("    <uses-permission android:name=\"android.permission.READ_EXTERNAL_STORAGE\" android:maxSdkVersion=\"32\" />");
+            }
+            if (!manifest.includes("android.permission.WRITE_EXTERNAL_STORAGE")) {
+              perms.push("    <uses-permission android:name=\"android.permission.WRITE_EXTERNAL_STORAGE\" android:maxSdkVersion=\"29\" />");
+            }
+            if (perms.length > 0) {
+              manifest = manifest.replace(
+                "<application",
+                perms.join("\n") + "\n    <application"
+              );
+            }
+            fs.writeFileSync(manifestPath, manifest);
 
             const resDir = "android/app/src/main/res";
             const mipmaps = ["mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi"];
