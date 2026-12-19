@@ -3,6 +3,7 @@ import {Capacitor} from '@capacitor/core';
 import {CheckCircle2, Download, Film, RefreshCw, Scissors, Share2} from 'lucide-react';
 import {StudioExportItem, ToolId} from '../types/media';
 import {folderForTool, formatBytes, shareNativeBlob, triggerDownload} from '../utils/media';
+import {UniversalVideoPlayer} from './UniversalVideoPlayer';
 
 interface ResultCardProps {
   result: StudioExportItem;
@@ -55,12 +56,13 @@ export const ResultCard: React.FC<ResultCardProps> = ({
         </div>
       </div>
 
-      <div className="bg-slate-950/90 flex items-center justify-center p-3">
+      <div className="bg-slate-950/90 flex items-center justify-center p-3 min-h-44">
         {isVideo && (
-          <video
-            src={result.url}
-            controls
-            playsInline
+          <UniversalVideoPlayer
+            source={result.blob}
+            filename={result.name}
+            mimeType={result.mimeType}
+            nativeUrl={result.url}
             className="max-h-72 w-full rounded-lg object-contain"
           />
         )}

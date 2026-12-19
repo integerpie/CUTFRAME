@@ -14,6 +14,7 @@ import {
 import {JobProgressBar} from '../JobProgressBar';
 import {MediaDropzone} from '../MediaDropzone';
 import {ResultCard} from '../ResultCard';
+import {UniversalVideoPlayer} from '../UniversalVideoPlayer';
 
 interface CutToolProps {
   incomingFile: File | null;
@@ -37,7 +38,6 @@ export const CutTool: React.FC<CutToolProps> = ({
 
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState(false);
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [peaks, setPeaks] = useState<number[]>([]);
 
@@ -69,7 +69,6 @@ export const CutTool: React.FC<CutToolProps> = ({
     const url = URL.createObjectURL(selected);
     setFile(selected);
     setPreviewUrl(url);
-    setPreviewError(false);
     setResult(null);
     setError(null);
     setIsPlaying(false);
@@ -470,29 +469,26 @@ export const CutTool: React.FC<CutToolProps> = ({
               </div>
             ) : (
               <div className="bg-slate-950 flex items-center justify-center p-2 min-h-40">
-                {previewError ? (
-                  <p className="py-8 px-4 text-center text-xs text-slate-400">
-                    Preview unavailable for this codec on your device. You can still trim and export below.
-                  </p>
-                ) : (
-                  <video
-                    ref={mediaRef as React.RefObject<HTMLVideoElement>}
-                    src={previewUrl}
-                    playsInline
-                    onClick={togglePlay}
-                    onError={() => setPreviewError(true)}
-                    onTimeUpdate={handleTimeUpdate}
-                    onLoadedMetadata={(e) => {
-                      const dur = e.currentTarget.duration;
-                      if (Number.isFinite(dur) && dur > 0) {
-                        setDuration(dur);
-                        setEndSec((prev) => (prev <= 0 || prev > dur ? dur : prev));
-                      }
-                    }}
-                    onEnded={() => setIsPlaying(false)}
-                    className="max-h-72 w-full rounded-lg object-contain cursor-pointer"
-                  />
-                )}
+                <UniversalVideoPlayer
+                  ref={mediaRef as React.RefObject<HTMLVideoElement>}
+                  source={file}
+                  filename={file.name}
+                  mimeType={file.type}
+                  nativeUrl={previewUrl}
+                  controls={false}
+                  playsInline
+                  onClick={togglePlay}
+                  onTimeUpdate={handleTimeUpdate}
+                  onLoadedMetadata={(e) => {
+                    const dur = e.currentTarget.duration;
+                    if (Number.isFinite(dur) && dur > 0) {
+                      setDuration(dur);
+                      setEndSec((prev) => (prev <= 0 || prev > dur ? dur : prev));
+                    }
+                  }}
+                  onEnded={() => setIsPlaying(false)}
+                  className="max-h-72 w-full rounded-lg object-contain cursor-pointer"
+                />
               </div>
             )}
 

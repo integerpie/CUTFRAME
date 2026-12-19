@@ -11,6 +11,7 @@ import {
 import {JobProgressBar} from '../JobProgressBar';
 import {MediaDropzone} from '../MediaDropzone';
 import {ResultCard} from '../ResultCard';
+import {UniversalVideoPlayer} from '../UniversalVideoPlayer';
 
 interface ConvertToolProps {
   incomingFile: File | null;
@@ -331,10 +332,11 @@ export const ConvertTool: React.FC<ConvertToolProps> = ({
               {previewUrl && metadata?.kind === 'audio' ? (
                 <audio src={previewUrl} controls className="w-full" />
               ) : previewUrl ? (
-                <video
-                  src={previewUrl}
-                  controls
-                  playsInline
+                <UniversalVideoPlayer
+                  source={file}
+                  filename={file.name}
+                  mimeType={file.type}
+                  nativeUrl={previewUrl}
                   className="max-h-64 w-full rounded-lg object-contain"
                 />
               ) : null}

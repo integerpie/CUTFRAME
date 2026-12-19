@@ -5,7 +5,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Film,
   FolderArchive,
   Layers,
   Trash2,
@@ -24,6 +23,7 @@ import {
 } from '../../utils/media';
 import {JobProgressBar} from '../JobProgressBar';
 import {MediaDropzone} from '../MediaDropzone';
+import {UniversalVideoPlayer} from '../UniversalVideoPlayer';
 
 interface ExtractFramesToolProps {
   incomingFile: File | null;
@@ -39,6 +39,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
 
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [playableProxyUrl, setPlayableProxyUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState(false);
   const [metadata, setMetadata] = useState<MediaMetadata | null>(null);
   const [currentTime, setCurrentTime] = useState(0);
@@ -78,6 +79,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
     const url = URL.createObjectURL(selected);
     setFile(selected);
     setPreviewUrl(url);
+    setPlayableProxyUrl(null);
     setPreviewError(false);
     setCurrentTime(0);
     setError(null);
@@ -353,12 +355,14 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
             msg
           );
 
+        const fallbackSourceUrl = playableProxyUrl || (!previewError ? previewUrl : null);
+
         if (isCodecOrSeekError && safeStart > 0.05) {
           setStageText('Retrying with accurate decode seek...');
           try {
             files = await runFFmpegAttempt('output');
           } catch (retryErr) {
-            if (previewUrl && !previewError && !cancelFallbackRef.current) {
+            if (fallbackSourceUrl && !cancelFallbackRef.current) {
               const fallbackStep =
                 batchMode === 'interval'
                   ? Math.max(0.1, intervalSeconds)
@@ -366,7 +370,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                     ? 1 / Math.max(0.1, fpsRate)
                     : 1 / 24;
               const fallbackFrames = await extractFramesWithVideoElement(
-                previewUrl,
+                fallbackSourceUrl,
                 file.name,
                 safeStart,
                 safeEnd,
@@ -382,7 +386,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
             }
             throw retryErr;
           }
-        } else if (isCodecOrSeekError && previewUrl && !previewError && !cancelFallbackRef.current) {
+        } else if (isCodecOrSeekError && fallbackSourceUrl && !cancelFallbackRef.current) {
           const fallbackStep =
             batchMode === 'interval'
               ? Math.max(0.1, intervalSeconds)
@@ -390,7 +394,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                 ? 1 / Math.max(0.1, fpsRate)
                 : 1 / 24;
           const fallbackFrames = await extractFramesWithVideoElement(
-            previewUrl,
+            fallbackSourceUrl,
             file.name,
             safeStart,
             safeEnd,
@@ -504,6 +508,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
           clearFrames();
           if (previewUrl) URL.revokeObjectURL(previewUrl);
           setPreviewUrl(null);
+          setPlayableProxyUrl(null);
         }}
       />
 
@@ -512,33 +517,28 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
           {/* Player & Instant Snapshot */}
           <div className="lg:col-span-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#12161F] overflow-hidden">
             <div className="bg-slate-950 flex items-center justify-center p-2 min-h-44">
-              {previewError ? (
-                <div className="flex flex-col items-center justify-center gap-2 py-8 px-4 text-center">
-                  <Film className="h-8 w-8 text-slate-500" />
-                  <p className="text-xs font-medium text-slate-300">
-                    Preview unavailable for this video codec on your device.
-                  </p>
-                  <p className="text-[11px] text-slate-500 max-w-xs">
-                    You can still try Batch Extraction below, or convert it to MP4 first.
-                  </p>
-                </div>
-              ) : (
-                <video
-                  ref={videoRef}
-                  src={previewUrl}
-                  controls
-                  playsInline
-                  onError={() => setPreviewError(true)}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  onLoadedMetadata={(e) => {
-                    const dur = e.currentTarget.duration;
-                    if (Number.isFinite(dur) && dur > 0) {
-                      setRangeEnd(Number(dur.toFixed(2)));
-                    }
-                  }}
-                  className="max-h-80 w-full rounded-lg object-contain"
-                />
-              )}
+              <UniversalVideoPlayer
+                ref={videoRef}
+                source={file}
+                filename={file.name}
+                mimeType={file.type}
+                nativeUrl={previewUrl}
+                controls
+                playsInline
+                onNativeError={() => setPreviewError(true)}
+                onProxyReady={(url) => {
+                  setPlayableProxyUrl(url);
+                  setPreviewError(false);
+                }}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onLoadedMetadata={(e) => {
+                  const dur = e.currentTarget.duration;
+                  if (Number.isFinite(dur) && dur > 0) {
+                    setRangeEnd(Number(dur.toFixed(2)));
+                  }
+                }}
+                className="max-h-80 w-full rounded-lg object-contain"
+              />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 dark:border-slate-800 px-4 py-3">
