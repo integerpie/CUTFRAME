@@ -19,7 +19,7 @@ import {PhotoVideoTool} from './components/tools/PhotoVideoTool';
 import {ToolboxTool} from './components/tools/ToolboxTool';
 import {ffmpegService} from './services/ffmpegService';
 import {StudioExportItem, ToolId} from './types/media';
-import {formatBytes, triggerDownload} from './utils/media';
+import {folderForTool, formatBytes, triggerDownload} from './utils/media';
 
 const NAV_ITEMS: Array<{
   id: ToolId;
@@ -243,7 +243,9 @@ export default function App() {
                     )}
                     <button
                       type="button"
-                      onClick={() => triggerDownload(item.blob, item.name)}
+                      onClick={() =>
+                        triggerDownload(item.blob, item.name, folderForTool(item.tool, item.mimeType))
+                      }
                       className="inline-flex items-center gap-1.5 rounded-md bg-slate-900 dark:bg-slate-100 px-3 py-1 text-xs font-semibold text-white dark:text-slate-900 hover:opacity-90"
                     >
                       <Download className="h-3 w-3" />

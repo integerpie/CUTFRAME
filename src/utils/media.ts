@@ -8,8 +8,58 @@ export interface NativeSaveEventDetail {
   status: 'saving' | 'saved' | 'error';
   filename: string;
   locationLabel?: string;
+  folderLabel?: string;
   uri?: string;
   errorMessage?: string;
+}
+
+interface CutframeSaverBridge {
+  saveCachedFile(
+    cacheFilename: string,
+    projectFolder: string,
+    displayName: string,
+    mimeType: string
+  ): string;
+}
+
+declare global {
+  interface Window {
+    CutframeSaver?: CutframeSaverBridge;
+  }
+}
+
+export function sanitizeFolderName(name?: string): string {
+  const cleaned = (name || 'Exports')
+    .replace(/[\\/:*?"<>|&]+/g, ' ')
+    .replace(/\.\./g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || 'Exports';
+}
+
+export function folderForTool(tool?: string, mimeType?: string): string {
+  const key = (tool || '').trim().toLowerCase();
+  if (key === 'convert' || key === 'converted video' || key === 'converted audio') {
+    return mimeType?.startsWith('audio/') ? 'Converted Audio' : 'Converted Video';
+  }
+  const map: Record<string, string> = {
+    frames: 'Extracted Frames',
+    'extract frames': 'Extracted Frames',
+    'extracted frames': 'Extracted Frames',
+    cut: 'Cut Video',
+    'cut video': 'Cut Video',
+    'photo video': 'Static Video',
+    'static video': 'Static Video',
+    'extract audio': 'Extracted Audio',
+    'extracted audio': 'Extracted Audio',
+    'merge clips': 'Merged Clips',
+    'merged clips': 'Merged Clips',
+    'speed & rotate': 'Speed and Rotate',
+    'speed and rotate': 'Speed and Rotate',
+    'video to gif': 'Video to GIF',
+    'replace audio': 'Replace Audio',
+  };
+  return sanitizeFolderName(map[key] || tool || 'Exports');
 }
 
 export const NATIVE_SAVE_EVENT = 'cutframe:native-save';
@@ -242,42 +292,96 @@ function blobToBase64(blob: Blob): Promise<string> {
 
 async function saveNativeBlob(
   blob: Blob,
-  filename: string
-): Promise<{uri: string; locationLabel: string; savedFilename: string}> {
+  filename: string,
+  projectFolder: string
+): Promise<{uri: string; locationLabel: string; folderLabel: string; savedFilename: string}> {
   const base64Data = await blobToBase64(blob);
   const ext = getFileExtension(filename);
   const base = getBaseName(filename);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(11, 19);
   const uniqueName = ext ? `${base}_${stamp}.${ext}` : `${base}_${stamp}`;
+  const safeProject = sanitizeFolderName(projectFolder);
+  const mimeType = blob.type || mimeForExtension(ext);
+
+  // Preferred path on Android 9-15+: write via MediaStore.Downloads directly into Download/repo/cutframe/<project>/
+  // Only writes our own new file inside repo/cutframe/ and never touches any other folder in Download/repo/.
+  if (window.CutframeSaver && typeof window.CutframeSaver.saveCachedFile === 'function') {
+    const cacheName = `cutframe_tmp_${crypto.randomUUID()}.${ext || 'bin'}`;
+    try {
+      await Filesystem.writeFile({
+        path: cacheName,
+        data: base64Data,
+        directory: Directory.Cache,
+        recursive: true,
+      });
+      const response = window.CutframeSaver.saveCachedFile(
+        cacheName,
+        safeProject,
+        filename,
+        mimeType
+      );
+      if (response && response.startsWith('OK:')) {
+        const payload = response.slice(3);
+        const sepIdx = payload.indexOf('|');
+        const uri = sepIdx >= 0 ? payload.slice(0, sepIdx) : payload;
+        const relPath =
+          sepIdx >= 0 ? payload.slice(sepIdx + 1) : `Download/repo/cutframe/${safeProject}/${filename}`;
+        return {
+          uri,
+          locationLabel: relPath,
+          folderLabel: `Download/repo/cutframe/${safeProject}`,
+          savedFilename: filename,
+        };
+      }
+    } catch {
+      // Fall through to Capacitor Filesystem candidates
+    } finally {
+      await Filesystem.deleteFile({path: cacheName, directory: Directory.Cache}).catch(
+        () => undefined
+      );
+    }
+  }
 
   const candidates: Array<{
     directory: Directory;
     path: string;
     label: string;
+    folderLabel: string;
     name: string;
   }> = [
     {
+      directory: Directory.ExternalStorage,
+      path: `Download/repo/cutframe/${safeProject}/${filename}`,
+      label: `Download/repo/cutframe/${safeProject}/${filename}`,
+      folderLabel: `Download/repo/cutframe/${safeProject}`,
+      name: filename,
+    },
+    {
+      directory: Directory.ExternalStorage,
+      path: `Download/repo/cutframe/${safeProject}/${uniqueName}`,
+      label: `Download/repo/cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `Download/repo/cutframe/${safeProject}`,
+      name: uniqueName,
+    },
+    {
       directory: Directory.Documents,
-      path: `Cutframe/${filename}`,
-      label: `Documents/Cutframe/${filename}`,
+      path: `repo/cutframe/${safeProject}/${filename}`,
+      label: `Documents/repo/cutframe/${safeProject}/${filename}`,
+      folderLabel: `Documents/repo/cutframe/${safeProject}`,
       name: filename,
     },
     {
       directory: Directory.Documents,
-      path: `Cutframe/${uniqueName}`,
-      label: `Documents/Cutframe/${uniqueName}`,
-      name: uniqueName,
-    },
-    {
-      directory: Directory.ExternalStorage,
-      path: `Download/Cutframe/${uniqueName}`,
-      label: `Download/Cutframe/${uniqueName}`,
+      path: `repo/cutframe/${safeProject}/${uniqueName}`,
+      label: `Documents/repo/cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `Documents/repo/cutframe/${safeProject}`,
       name: uniqueName,
     },
     {
       directory: Directory.Data,
-      path: `Cutframe/${uniqueName}`,
-      label: `App Storage/Cutframe/${uniqueName}`,
+      path: `repo/cutframe/${safeProject}/${uniqueName}`,
+      label: `App Storage/repo/cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `App Storage/repo/cutframe/${safeProject}`,
       name: uniqueName,
     },
   ];
@@ -294,6 +398,7 @@ async function saveNativeBlob(
       return {
         uri: res.uri,
         locationLabel: candidate.label,
+        folderLabel: candidate.folderLabel,
         savedFilename: candidate.name,
       };
     } catch (err) {
@@ -319,7 +424,11 @@ export async function shareNativeBlob(blob: Blob, filename: string): Promise<voi
   });
 }
 
-export function triggerDownload(blobOrUrl: Blob | string, filename: string): void {
+export function triggerDownload(
+  blobOrUrl: Blob | string,
+  filename: string,
+  projectFolder = 'Exports'
+): void {
   if (Capacitor.isNativePlatform() && blobOrUrl instanceof Blob) {
     const id = crypto.randomUUID();
     emitSaveEvent({
@@ -330,12 +439,13 @@ export function triggerDownload(blobOrUrl: Blob | string, filename: string): voi
 
     void (async () => {
       try {
-        const saved = await saveNativeBlob(blobOrUrl, filename);
+        const saved = await saveNativeBlob(blobOrUrl, filename, projectFolder);
         emitSaveEvent({
           id,
           status: 'saved',
           filename: saved.savedFilename,
           locationLabel: saved.locationLabel,
+          folderLabel: saved.folderLabel,
           uri: saved.uri,
         });
       } catch (err) {

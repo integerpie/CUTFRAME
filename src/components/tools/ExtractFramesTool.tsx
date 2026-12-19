@@ -467,7 +467,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
         compression: useDeflate ? 'DEFLATE' : 'STORE',
         ...(useDeflate ? {compressionOptions: {level: 6}} : {}),
       });
-      triggerDownload(blob, `${getBaseName(file.name)}_frames.zip`);
+      triggerDownload(blob, `${getBaseName(file.name)}_frames.zip`, 'Extracted Frames');
     } finally {
       setIsZipping(false);
     }
@@ -876,7 +876,7 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={() => triggerDownload(frame.blob, frame.name)}
+                      onClick={() => triggerDownload(frame.blob, frame.name, 'Extracted Frames')}
                       aria-label={`Download ${frame.name}`}
                       className="rounded p-1 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-slate-100"
                     >
@@ -948,7 +948,9 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => triggerDownload(lightboxFrame.blob, lightboxFrame.name)}
+                  onClick={() =>
+                    triggerDownload(lightboxFrame.blob, lightboxFrame.name, 'Extracted Frames')
+                  }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700"
                 >
                   <Download className="h-3.5 w-3.5" />
