@@ -5,15 +5,20 @@ import {MediaMetadata} from '../types/media';
 
 export interface NativeSaveEventDetail {
   id: string;
-  status: 'saving' | 'saved' | 'error';
+  status: 'saving' | 'saved' | 'permission_needed' | 'error';
   filename: string;
   locationLabel?: string;
   folderLabel?: string;
   uri?: string;
+  blob?: Blob;
+  projectFolder?: string;
+  permissionKind?: 'all_files' | 'storage';
   errorMessage?: string;
 }
 
 interface CutframeSaverBridge {
+  hasStorageAccess?: () => boolean;
+  requestStorageAccess?: () => void;
   saveCachedFile(
     cacheFilename: string,
     projectFolder: string,
@@ -290,6 +295,26 @@ function blobToBase64(blob: Blob): Promise<string> {
   });
 }
 
+class NativePermissionRequiredError extends Error {
+  public readonly kind: 'all_files' | 'storage';
+  constructor(kind: 'all_files' | 'storage') {
+    super(
+      kind === 'all_files'
+        ? "Enable 'All files access' so Cutframe can save directly into Download/repo/.cutframe."
+        : 'Grant storage permission so Cutframe can save into Download/repo/.cutframe.'
+    );
+    this.kind = kind;
+  }
+}
+
+let pendingNativeSave: {
+  id: string;
+  blob: Blob;
+  filename: string;
+  projectFolder: string;
+} | null = null;
+let permissionReturnCleanup: (() => void) | null = null;
+
 async function saveNativeBlob(
   blob: Blob,
   filename: string,
@@ -303,7 +328,7 @@ async function saveNativeBlob(
   const safeProject = sanitizeFolderName(projectFolder);
   const mimeType = blob.type || mimeForExtension(ext);
 
-  // Preferred path on Android 9-15+: write via MediaStore.Downloads directly into Download/repo/.cutframe/<project>/
+  // Preferred path on Android 9-15+: write directly via java.io.File into Download/repo/.cutframe/<project>/
   // Only writes our own new file inside repo/.cutframe/ and never touches any other folder in Download/repo/.
   if (window.CutframeSaver && typeof window.CutframeSaver.saveCachedFile === 'function') {
     const cacheName = `cutframe_tmp_${crypto.randomUUID()}.${ext || 'bin'}`;
@@ -320,6 +345,12 @@ async function saveNativeBlob(
         filename,
         mimeType
       );
+      if (response === 'NEED_PERMISSION:ALL_FILES') {
+        throw new NativePermissionRequiredError('all_files');
+      }
+      if (response === 'NEED_PERMISSION:STORAGE') {
+        throw new NativePermissionRequiredError('storage');
+      }
       if (response && response.startsWith('OK:')) {
         const payload = response.slice(3);
         const sepIdx = payload.indexOf('|');
@@ -333,8 +364,14 @@ async function saveNativeBlob(
           savedFilename: filename,
         };
       }
-    } catch {
-      // Fall through to Capacitor Filesystem candidates
+      if (response && response.startsWith('ERROR:')) {
+        throw new Error(response.slice(6) || 'Could not save to Download/repo/.cutframe.');
+      }
+    } catch (err) {
+      if (err instanceof NativePermissionRequiredError) {
+        throw err;
+      }
+      // Fall through to Capacitor Filesystem candidates only if bridge itself threw unexpectedly
     } finally {
       await Filesystem.deleteFile({path: cacheName, directory: Directory.Cache}).catch(
         () => undefined
@@ -409,6 +446,117 @@ async function saveNativeBlob(
   throw lastError instanceof Error ? lastError : new Error('Could not write file to device storage.');
 }
 
+async function performNativeSave(
+  id: string,
+  blob: Blob,
+  filename: string,
+  projectFolder: string
+): Promise<void> {
+  emitSaveEvent({
+    id,
+    status: 'saving',
+    filename,
+    blob,
+    projectFolder,
+  });
+
+  try {
+    const saved = await saveNativeBlob(blob, filename, projectFolder);
+    if (pendingNativeSave?.id === id) {
+      pendingNativeSave = null;
+    }
+    emitSaveEvent({
+      id,
+      status: 'saved',
+      filename: saved.savedFilename,
+      locationLabel: saved.locationLabel,
+      folderLabel: saved.folderLabel,
+      uri: saved.uri,
+      blob,
+      projectFolder,
+    });
+  } catch (err) {
+    if (err instanceof NativePermissionRequiredError) {
+      pendingNativeSave = {id, blob, filename, projectFolder};
+      emitSaveEvent({
+        id,
+        status: 'permission_needed',
+        filename,
+        blob,
+        projectFolder,
+        permissionKind: err.kind,
+        errorMessage: err.message,
+      });
+      return;
+    }
+
+    emitSaveEvent({
+      id,
+      status: 'error',
+      filename,
+      blob,
+      projectFolder,
+      errorMessage:
+        err instanceof Error ? err.message : 'Storage permission denied by Android.',
+    });
+  }
+}
+
+export function retryPendingNativeSave(): void {
+  if (!pendingNativeSave) return;
+  const {id, blob, filename, projectFolder} = pendingNativeSave;
+  void performNativeSave(id, blob, filename, projectFolder);
+}
+
+export function requestNativeStoragePermission(): void {
+  try {
+    window.CutframeSaver?.requestStorageAccess?.();
+  } catch {
+    // ignore
+  }
+
+  if (permissionReturnCleanup) {
+    permissionReturnCleanup();
+    permissionReturnCleanup = null;
+  }
+
+  const checkAndRetry = () => {
+    try {
+      if (window.CutframeSaver?.hasStorageAccess?.()) {
+        cleanup();
+        retryPendingNativeSave();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const onVisibility = () => {
+    if (document.visibilityState === 'visible') {
+      window.setTimeout(checkAndRetry, 250);
+    }
+  };
+
+  const onFocus = () => {
+    window.setTimeout(checkAndRetry, 250);
+  };
+
+  const intervalId = window.setInterval(checkAndRetry, 1000);
+  const timeoutId = window.setTimeout(() => cleanup(), 120000);
+
+  const cleanup = () => {
+    window.removeEventListener('focus', onFocus);
+    document.removeEventListener('visibilitychange', onVisibility);
+    window.clearInterval(intervalId);
+    window.clearTimeout(timeoutId);
+    permissionReturnCleanup = null;
+  };
+
+  permissionReturnCleanup = cleanup;
+  window.addEventListener('focus', onFocus);
+  document.addEventListener('visibilitychange', onVisibility);
+}
+
 export async function shareNativeBlob(blob: Blob, filename: string): Promise<void> {
   const base64Data = await blobToBase64(blob);
   const res = await Filesystem.writeFile({
@@ -431,33 +579,7 @@ export function triggerDownload(
 ): void {
   if (Capacitor.isNativePlatform() && blobOrUrl instanceof Blob) {
     const id = crypto.randomUUID();
-    emitSaveEvent({
-      id,
-      status: 'saving',
-      filename,
-    });
-
-    void (async () => {
-      try {
-        const saved = await saveNativeBlob(blobOrUrl, filename, projectFolder);
-        emitSaveEvent({
-          id,
-          status: 'saved',
-          filename: saved.savedFilename,
-          locationLabel: saved.locationLabel,
-          folderLabel: saved.folderLabel,
-          uri: saved.uri,
-        });
-      } catch (err) {
-        emitSaveEvent({
-          id,
-          status: 'error',
-          filename,
-          errorMessage:
-            err instanceof Error ? err.message : 'Storage permission denied by Android.',
-        });
-      }
-    })();
+    void performNativeSave(id, blobOrUrl, filename, projectFolder);
     return;
   }
 
