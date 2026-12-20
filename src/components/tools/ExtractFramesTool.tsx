@@ -36,6 +36,8 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const cancelFallbackRef = useRef(false);
+  const touchStartXRef = useRef<number | null>(null);
+  const touchStartYRef = useRef<number | null>(null);
 
   const [file, setFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -482,6 +484,31 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
   const safePage = Math.min(page, totalPages);
   const pageStartIndex = (safePage - 1) * FRAMES_PER_PAGE;
   const visibleFrames = frames.slice(pageStartIndex, pageStartIndex + FRAMES_PER_PAGE);
+
+  const lightboxIndex = lightboxFrame ? frames.findIndex((f) => f.id === lightboxFrame.id) : -1;
+  const hasPrevFrame = lightboxIndex > 0;
+  const hasNextFrame = lightboxIndex >= 0 && lightboxIndex < frames.length - 1;
+
+  const goToLightboxIndex = (idx: number) => {
+    if (idx < 0 || idx >= frames.length) return;
+    setLightboxFrame(frames[idx]);
+    setPage(Math.floor(idx / FRAMES_PER_PAGE) + 1);
+  };
+
+  useEffect(() => {
+    if (!lightboxFrame) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setLightboxFrame(null);
+      } else if (e.key === 'ArrowLeft' && lightboxIndex > 0) {
+        goToLightboxIndex(lightboxIndex - 1);
+      } else if (e.key === 'ArrowRight' && lightboxIndex >= 0 && lightboxIndex < frames.length - 1) {
+        goToLightboxIndex(lightboxIndex + 1);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxFrame, lightboxIndex, frames]);
 
   return (
     <div className="space-y-6">
@@ -934,18 +961,18 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
 
       {lightboxFrame && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-4"
           onClick={() => setLightboxFrame(null)}
         >
           <div
             className="max-w-4xl w-full rounded-xl border border-slate-800 bg-[#12161F] overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
-              <div className="text-xs text-slate-200 font-mono">
+            <div className="flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-800">
+              <div className="min-w-0 truncate text-xs text-slate-200 font-mono">
                 {lightboxFrame.name} · {formatTimecode(lightboxFrame.timestamp)}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() =>
@@ -959,19 +986,95 @@ export const ExtractFramesTool: React.FC<ExtractFramesToolProps> = ({
                 <button
                   type="button"
                   onClick={() => setLightboxFrame(null)}
+                  aria-label="Close frame preview"
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
-            <div className="bg-black flex items-center justify-center p-4">
+
+            <div
+              className="relative bg-black flex items-center justify-center p-3 sm:p-4 select-none touch-pan-y"
+              onTouchStart={(e) => {
+                const touch = e.touches[0];
+                touchStartXRef.current = touch.clientX;
+                touchStartYRef.current = touch.clientY;
+              }}
+              onTouchEnd={(e) => {
+                const startX = touchStartXRef.current;
+                const startY = touchStartYRef.current;
+                touchStartXRef.current = null;
+                touchStartYRef.current = null;
+                if (startX === null || startY === null) return;
+                const touch = e.changedTouches[0];
+                const dx = touch.clientX - startX;
+                const dy = touch.clientY - startY;
+                if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                  if (dx < 0 && hasNextFrame) {
+                    goToLightboxIndex(lightboxIndex + 1);
+                  } else if (dx > 0 && hasPrevFrame) {
+                    goToLightboxIndex(lightboxIndex - 1);
+                  }
+                }
+              }}
+            >
+              {frames.length > 1 && (
+                <button
+                  type="button"
+                  disabled={!hasPrevFrame}
+                  onClick={() => goToLightboxIndex(lightboxIndex - 1)}
+                  aria-label="Previous frame"
+                  className="absolute left-2 sm:left-3 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white hover:bg-black/75 disabled:opacity-25 transition-colors"
+                >
+                  <ChevronLeft className="h-5 w-5" />
+                </button>
+              )}
+
               <img
                 src={lightboxFrame.url}
                 alt={lightboxFrame.name}
-                className="max-h-[75vh] w-auto object-contain"
+                className="max-h-[68vh] w-auto object-contain"
               />
+
+              {frames.length > 1 && (
+                <button
+                  type="button"
+                  disabled={!hasNextFrame}
+                  onClick={() => goToLightboxIndex(lightboxIndex + 1)}
+                  aria-label="Next frame"
+                  className="absolute right-2 sm:right-3 z-10 inline-flex h-10 w-10 items-center justify-center rounded-full border border-white/15 bg-black/55 text-white hover:bg-black/75 disabled:opacity-25 transition-colors"
+                >
+                  <ChevronRight className="h-5 w-5" />
+                </button>
+              )}
             </div>
+
+            {frames.length > 1 && (
+              <div className="flex items-center justify-between gap-3 px-4 py-2.5 border-t border-slate-800 bg-[#0F131B]">
+                <button
+                  type="button"
+                  disabled={!hasPrevFrame}
+                  onClick={() => goToLightboxIndex(lightboxIndex - 1)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-35 transition-colors"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Prev
+                </button>
+                <span className="font-mono text-xs text-slate-400">
+                  {lightboxIndex + 1} / {frames.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={!hasNextFrame}
+                  onClick={() => goToLightboxIndex(lightboxIndex + 1)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-35 transition-colors"
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -67,7 +67,7 @@ export const SaveToast: React.FC = () => {
             </p>
             {notice.status === 'saved' && (
               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                Open your phone File Manager to view it in {notice.folderLabel || 'Download/repo/cutframe'}.
+                Open your phone File Manager to view it in {notice.folderLabel || 'Download/repo/.cutframe'}.
               </p>
             )}
             {notice.status === 'error' && notice.errorMessage && (

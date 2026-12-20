@@ -303,8 +303,8 @@ async function saveNativeBlob(
   const safeProject = sanitizeFolderName(projectFolder);
   const mimeType = blob.type || mimeForExtension(ext);
 
-  // Preferred path on Android 9-15+: write via MediaStore.Downloads directly into Download/repo/cutframe/<project>/
-  // Only writes our own new file inside repo/cutframe/ and never touches any other folder in Download/repo/.
+  // Preferred path on Android 9-15+: write via MediaStore.Downloads directly into Download/repo/.cutframe/<project>/
+  // Only writes our own new file inside repo/.cutframe/ and never touches any other folder in Download/repo/.
   if (window.CutframeSaver && typeof window.CutframeSaver.saveCachedFile === 'function') {
     const cacheName = `cutframe_tmp_${crypto.randomUUID()}.${ext || 'bin'}`;
     try {
@@ -325,11 +325,11 @@ async function saveNativeBlob(
         const sepIdx = payload.indexOf('|');
         const uri = sepIdx >= 0 ? payload.slice(0, sepIdx) : payload;
         const relPath =
-          sepIdx >= 0 ? payload.slice(sepIdx + 1) : `Download/repo/cutframe/${safeProject}/${filename}`;
+          sepIdx >= 0 ? payload.slice(sepIdx + 1) : `Download/repo/.cutframe/${safeProject}/${filename}`;
         return {
           uri,
           locationLabel: relPath,
-          folderLabel: `Download/repo/cutframe/${safeProject}`,
+          folderLabel: `Download/repo/.cutframe/${safeProject}`,
           savedFilename: filename,
         };
       }
@@ -351,37 +351,37 @@ async function saveNativeBlob(
   }> = [
     {
       directory: Directory.ExternalStorage,
-      path: `Download/repo/cutframe/${safeProject}/${filename}`,
-      label: `Download/repo/cutframe/${safeProject}/${filename}`,
-      folderLabel: `Download/repo/cutframe/${safeProject}`,
+      path: `Download/repo/.cutframe/${safeProject}/${filename}`,
+      label: `Download/repo/.cutframe/${safeProject}/${filename}`,
+      folderLabel: `Download/repo/.cutframe/${safeProject}`,
       name: filename,
     },
     {
       directory: Directory.ExternalStorage,
-      path: `Download/repo/cutframe/${safeProject}/${uniqueName}`,
-      label: `Download/repo/cutframe/${safeProject}/${uniqueName}`,
-      folderLabel: `Download/repo/cutframe/${safeProject}`,
+      path: `Download/repo/.cutframe/${safeProject}/${uniqueName}`,
+      label: `Download/repo/.cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `Download/repo/.cutframe/${safeProject}`,
       name: uniqueName,
     },
     {
       directory: Directory.Documents,
-      path: `repo/cutframe/${safeProject}/${filename}`,
-      label: `Documents/repo/cutframe/${safeProject}/${filename}`,
-      folderLabel: `Documents/repo/cutframe/${safeProject}`,
+      path: `repo/.cutframe/${safeProject}/${filename}`,
+      label: `Documents/repo/.cutframe/${safeProject}/${filename}`,
+      folderLabel: `Documents/repo/.cutframe/${safeProject}`,
       name: filename,
     },
     {
       directory: Directory.Documents,
-      path: `repo/cutframe/${safeProject}/${uniqueName}`,
-      label: `Documents/repo/cutframe/${safeProject}/${uniqueName}`,
-      folderLabel: `Documents/repo/cutframe/${safeProject}`,
+      path: `repo/.cutframe/${safeProject}/${uniqueName}`,
+      label: `Documents/repo/.cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `Documents/repo/.cutframe/${safeProject}`,
       name: uniqueName,
     },
     {
       directory: Directory.Data,
-      path: `repo/cutframe/${safeProject}/${uniqueName}`,
-      label: `App Storage/repo/cutframe/${safeProject}/${uniqueName}`,
-      folderLabel: `App Storage/repo/cutframe/${safeProject}`,
+      path: `repo/.cutframe/${safeProject}/${uniqueName}`,
+      label: `App Storage/repo/.cutframe/${safeProject}/${uniqueName}`,
+      folderLabel: `App Storage/repo/.cutframe/${safeProject}`,
       name: uniqueName,
     },
   ];

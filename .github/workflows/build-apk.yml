@@ -171,7 +171,7 @@ jobs:
                           ? "application/octet-stream"
                           : mimeType.trim();
 
-                      String relDir = Environment.DIRECTORY_DOWNLOADS + "/repo/cutframe/" + safeProject;
+                      String relDir = Environment.DIRECTORY_DOWNLOADS + "/repo/.cutframe/" + safeProject;
                       Uri itemUri = null;
                       ContentResolver resolver = getContentResolver();
 
@@ -216,7 +216,7 @@ jobs:
                           } else {
                               File targetDir = new File(
                                   Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                                  "repo/cutframe/" + safeProject
+                                  "repo/.cutframe/" + safeProject
                               );
                               if (!targetDir.exists() && !targetDir.mkdirs()) {
                                   return "ERROR:Could not create folder in Downloads";
